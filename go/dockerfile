@@ -1,0 +1,35 @@
+
+FROM golang:1.26.4-alpine
+
+WORKDIR /app/go
+
+RUN apk add --no-cache git ca-certificates curl
+
+COPY go-mongo-vue-extention/go/go.mod go-mongo-vue-extention/go/go.sum ./
+COPY NeuroCallAi /app/NeuroCallAi
+
+ENV GOPROXY=https://goproxy.io,direct
+
+COPY go-mongo-vue-extention/go/ ./
+
+# Fix local NeuroCallAi module path
+RUN sed -i 's|C:/xampp/htdocs/NeuroCallAi|/app/NeuroCallAi|g' go.mod
+
+# Download dependencies
+RUN set -eux; \
+    for attempt in 1 2 3 4 5; do \
+        if go mod download; then \
+            exit 0; \
+        fi; \
+        echo "Go module download failed. Retry $attempt/5..."; \
+        sleep 5; \
+    done; \
+    exit 1
+
+RUN go build -o server .
+
+EXPOSE 8080/tcp
+EXPOSE 5060/udp
+EXPOSE 10000-20000/udp
+
+CMD ["./server"]

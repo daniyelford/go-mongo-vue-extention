@@ -1,0 +1,122 @@
+services:
+  mongo:
+    image: mongo:4.4
+    container_name: mongodb
+    environment:
+      - MONGO_INITDB_DATABASE=goMongoVue
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongo", "--quiet", "127.0.0.1/test", "--eval", "db.runCommand({ ping: 1 })"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+  redis:
+    image: redis:7
+    container_name: redisdb
+    command: ["redis-server", "--requirepass", "redisPass123"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redisPass123", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+  minio:
+    image: minio/minio
+    container_name: minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=admin
+      - MINIO_ROOT_PASSWORD=password123
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+  go:
+    build:
+      context: ..
+      dockerfile: go-mongo-vue-extention/go/Dockerfile
+    image: dnylfrd/go-mongo-vue-extention:go-1
+    container_name: go-server
+
+    env_file:
+      - ./go/.env
+
+    ports:
+      - "8080:8080/tcp"
+      - "5060:5060/udp"
+      - "10000-20000:10000-20000/udp"
+
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+      DB_NAME: goMongoVue
+
+      REDIS_ADDR: redis:6379
+      REDIS_PASS: redisPass123
+
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: admin
+      MINIO_SECRET_KEY: password123
+      MINIO_BUCKET: media
+
+      PORT: "8080"
+
+      IP_DEFAULT: "192.168.1.50"
+      NEUROCALL_DOMAIN: "192.168.1.50"
+      NEUROCALL_SIP_PORT: "5060"
+
+      NEUROCALL_RTP_MIN_PORT: "10000"
+      NEUROCALL_RTP_MAX_PORT: "20000"
+
+      NEUROCALL_STT_MODEL: "/app/NeuroCallAi/models/stt_fa_small_new.json"
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+    networks:
+      - app-network
+  vue:
+    build: ./vue
+    image: dnylfrd/go-mongo-vue-extention:vue-1
+    container_name: vue-client
+    ports:
+      - "3000:80"
+    depends_on:
+      go:
+        condition: service_healthy
+    volumes:
+      - ./vue/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - app-network
+volumes:
+  mongo-data:
+  redis-data:
+  minio-data:
+  mysql-data:
+networks:
+  app-network:
+    driver: bridge

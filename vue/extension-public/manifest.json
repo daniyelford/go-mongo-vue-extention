@@ -1,0 +1,25 @@
+
+{
+  "manifest_version": 3,
+  "name": "Go Mongo Vue",
+  "version": "1.0.0",
+  "description": "Go Mongo Vue Chrome Extension",
+  "action": {
+    "default_title": "Go Mongo Vue",
+    "default_popup": "index.html#/"
+  },
+  "permissions": [
+    "storage",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:3000/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "side_panel": {
+    "default_path": "index.html#/login"
+  }
+}
