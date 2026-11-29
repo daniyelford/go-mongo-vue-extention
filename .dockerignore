@@ -21,4 +21,6 @@ node_modules/
 !docker-go-proxy/
 !docker-go-proxy/**
 
-go/NeuroCallAi/data/raw/
+go/NeuroCallAi/data/raw/commonvoice/fa/
+go/NeuroCallAi/data/raw/commonvoice/en/
+go/NeuroCallAi/data/tts/persian/
