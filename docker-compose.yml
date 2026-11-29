@@ -1,16 +1,17 @@
 services:
   mongo:
-    image: mongo:4.4
+    image: mongo:7
     container_name: mongodb
     environment:
       - MONGO_INITDB_DATABASE=goMongoVue
     volumes:
       - mongo-data:/data/db
     healthcheck:
-      test: ["CMD", "mongo", "--quiet", "127.0.0.1/test", "--eval", "db.runCommand({ ping: 1 })"]
+      test: ["CMD", "mongosh", "--quiet", "127.0.0.1:27017/test", "--eval", "db.runCommand({ ping: 1 }).ok"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 20s
     networks:
       - app-network
   redis:
@@ -47,8 +48,8 @@ services:
       - app-network
   go:
     build:
-      context: ..
-      dockerfile: go-mongo-vue-extention/go/Dockerfile
+      context: .
+      dockerfile: go/Dockerfile
     image: dnylfrd/go-mongo-vue-extention:go-1
     container_name: go-server
 
@@ -71,25 +72,19 @@ services:
     environment:
       MONGO_URI: mongodb://mongo:27017
       DB_NAME: goMongoVue
-
       REDIS_ADDR: redis:6379
       REDIS_PASS: redisPass123
-
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: admin
       MINIO_SECRET_KEY: password123
       MINIO_BUCKET: media
-
       PORT: "8080"
-
       IP_DEFAULT: "192.168.1.50"
       NEUROCALL_DOMAIN: "192.168.1.50"
       NEUROCALL_SIP_PORT: "5060"
-
       NEUROCALL_RTP_MIN_PORT: "10000"
       NEUROCALL_RTP_MAX_PORT: "20000"
-
-      NEUROCALL_STT_MODEL: "/app/NeuroCallAi/models/stt_fa_small_new.json"
+      NEUROCALL_STT_MODEL: "/app/go/NeuroCallAi/models/stt_fa_small_new.json"
 
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]

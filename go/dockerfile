@@ -1,33 +1,76 @@
 
-FROM golang:1.26.4-alpine
+# =========================================================
+# Build Stage
+# =========================================================
+# FROM golang:1.26.4-bookworm AS builder
+FROM public.ecr.aws/docker/library/golang:1.26-bookworm AS builder
+ENV GOTOOLCHAIN=local \
+    GOPATH=/go \
+    GOMODCACHE=/go/pkg/mod \
+    CGO_ENABLED=1 \
+    GOOS=linux \
+    GOARCH=amd64 \
+    GOPROXY=file:///go-proxy \
+    GOSUMDB=off
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app/go
 
-RUN apk add --no-cache git ca-certificates curl
+# Local Go module proxy
+COPY docker-go-proxy/ /go-proxy/
 
-COPY go-mongo-vue-extention/go/go.mod go-mongo-vue-extention/go/go.sum ./
-COPY NeuroCallAi /app/NeuroCallAi
+# Main Go module, including NeuroCallAi source
+COPY go/ ./
 
-ENV GOPROXY=https://goproxy.io,direct
+# Download dependencies and build the main application
+RUN mkdir -p /out && \
+    go version && \
+    go mod download && \
+    go build -trimpath -o /out/server .
 
-COPY go-mongo-vue-extention/go/ ./
-
-# Fix local NeuroCallAi module path
-RUN sed -i 's|C:/xampp/htdocs/NeuroCallAi|/app/NeuroCallAi|g' go.mod
-
-# Download dependencies
+# Collect Sherpa-ONNX Linux native libraries
 RUN set -eux; \
-    for attempt in 1 2 3 4 5; do \
-        if go mod download; then \
-            exit 0; \
-        fi; \
-        echo "Go module download failed. Retry $attempt/5..."; \
-        sleep 5; \
-    done; \
-    exit 1
+    SHERPA_LIB="$(find /go/pkg/mod/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.8 \
+      -type d -path '*/lib/x86_64-unknown-linux-gnu' -print -quit)"; \
+    test -n "$SHERPA_LIB"; \
+    mkdir -p /out/sherpa; \
+    cp -a "$SHERPA_LIB"/. /out/sherpa/
 
-RUN go build -o server .
 
+# =========================================================
+# Runtime Stage
+# =========================================================
+# FROM debian:bookworm-slim AS runtime
+FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libstdc++6 \
+    libgcc-s1 \
+    libgomp1 \
+    libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/go
+
+# Main application binary
+COPY --from=builder /out/server ./server
+
+# Sherpa-ONNX native Linux libraries
+COPY --from=builder /out/sherpa/ /usr/local/lib/sherpa-onnx/
+
+ENV LD_LIBRARY_PATH="/usr/local/lib/sherpa-onnx"
+
+# Runtime models and TTS resources
+COPY --from=builder /app/go/NeuroCallAi/models/ ./NeuroCallAi/models/
+COPY --from=builder /app/go/NeuroCallAi/data/tts/ ./NeuroCallAi/data/tts/
 EXPOSE 8080/tcp
 EXPOSE 5060/udp
 EXPOSE 10000-20000/udp

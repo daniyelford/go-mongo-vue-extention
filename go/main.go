@@ -10,6 +10,7 @@ import (
 	"go-mongo-vue-extention-go/service"
 	neurocallruntime "go-mongo-vue-extention-go/service/neurocall"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -37,17 +38,91 @@ func optionalPort(name string) (int, error) {
 	return port, nil
 }
 
+func runNeuroCall(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
+
+	// NeuroCallAi configuration
+	sipPort, err := optionalPort("NEUROCALL_SIP_PORT")
+	if err != nil {
+		log.Printf("NeuroCallAi configuration failed: %v", err)
+		return
+	}
+
+	rtpMinPort, err := optionalPort("NEUROCALL_RTP_MIN_PORT")
+	if err != nil {
+		log.Printf("NeuroCallAi configuration failed: %v", err)
+		return
+	}
+
+	rtpMaxPort, err := optionalPort("NEUROCALL_RTP_MAX_PORT")
+	if err != nil {
+		log.Printf("NeuroCallAi configuration failed: %v", err)
+		return
+	}
+
+	// Initialize NeuroCallAi after HTTP is listening.
+	log.Println("NeuroCallAi initialization started")
+
+	neuroRuntime, err := neurocallruntime.New(neurocallruntime.Config{
+		STTModelPath: os.Getenv("NEUROCALL_STT_MODEL"),
+		ExternalIP:   os.Getenv("IP_DEFAULT"),
+		Domain:       os.Getenv("NEUROCALL_DOMAIN"),
+		SIPPort:      sipPort,
+		RTPMinPort:   rtpMinPort,
+		RTPMaxPort:   rtpMaxPort,
+	})
+	if err != nil {
+		log.Printf("NeuroCallAi initialization failed: %v", err)
+		return
+	}
+
+	// Always release NeuroCallAi resources.
+	defer func() {
+		if err := neuroRuntime.Stop(); err != nil {
+			log.Printf("NeuroCallAi shutdown error: %v", err)
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		log.Printf("NeuroCallAi startup canceled: %v", err)
+		return
+	}
+
+	if err := neuroRuntime.Start(ctx); err != nil {
+		log.Printf("NeuroCallAi SIP startup failed: %v", err)
+		return
+	}
+
+	actualSIPPort := sipPort
+	if actualSIPPort == 0 {
+		actualSIPPort = 5060
+	}
+
+	log.Printf(
+		"NeuroCallAi SIP server started on UDP :%d",
+		actualSIPPort,
+	)
+
+	// Wait for application shutdown.
+	<-ctx.Done()
+
+	log.Println("NeuroCallAi shutdown requested")
+}
+
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Println("No .env file found; using system environment")
 	}
 
-	ctx, stop := signal.NotifyContext(
+	signalCtx, stop := signal.NotifyContext(
 		context.Background(),
 		os.Interrupt,
 		syscall.SIGTERM,
 	)
 	defer stop()
+
+	ctx, cancel := context.WithCancel(signalCtx)
+	defer cancel()
 
 	// MongoDB
 	client, err := mongo.Connect(
@@ -60,11 +135,11 @@ func main() {
 	}
 
 	defer func() {
-		disconnectCtx, cancel := context.WithTimeout(
+		disconnectCtx, disconnectCancel := context.WithTimeout(
 			context.Background(),
 			10*time.Second,
 		)
-		defer cancel()
+		defer disconnectCancel()
 
 		if err := client.Disconnect(disconnectCtx); err != nil {
 			log.Printf("Mongo disconnect error: %v", err)
@@ -98,7 +173,11 @@ func main() {
 		DB:       0,
 	})
 
-	defer redisClient.Close()
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			log.Printf("Redis close error: %v", err)
+		}
+	}()
 
 	if err := redisClient.Ping(ctx).Err(); err != nil {
 		log.Printf("Redis ping failed: %v", err)
@@ -115,51 +194,6 @@ func main() {
 
 	service.WebAuthnInit()
 
-	// NeuroCallAi configuration
-	sipPort, err := optionalPort("NEUROCALL_SIP_PORT")
-	if err != nil {
-		log.Println(err)
-		return
-	}
-
-	rtpMinPort, err := optionalPort("NEUROCALL_RTP_MIN_PORT")
-	if err != nil {
-		log.Println(err)
-		return
-	}
-
-	rtpMaxPort, err := optionalPort("NEUROCALL_RTP_MAX_PORT")
-	if err != nil {
-		log.Println(err)
-		return
-	}
-
-	neuroRuntime, err := neurocallruntime.New(neurocallruntime.Config{
-		STTModelPath: os.Getenv("NEUROCALL_STT_MODEL"),
-		ExternalIP:   os.Getenv("IP_DEFAULT"),
-		Domain:       os.Getenv("NEUROCALL_DOMAIN"),
-		SIPPort:      sipPort,
-		RTPMinPort:   rtpMinPort,
-		RTPMaxPort:   rtpMaxPort,
-	})
-	if err != nil {
-		log.Printf("NeuroCallAi initialization failed: %v", err)
-		return
-	}
-
-	// Start SIP server inside this backend process.
-	if err := neuroRuntime.Start(ctx); err != nil {
-		log.Printf("NeuroCallAi SIP startup failed: %v", err)
-		return
-	}
-
-	log.Printf("NeuroCallAi SIP server started on UDP :%d", func() int {
-		if sipPort > 0 {
-			return sipPort
-		}
-		return 5060
-	}())
-
 	// HTTP server
 	r := router.NewRouter()
 
@@ -173,12 +207,26 @@ func main() {
 		Handler: r,
 	}
 
+	// Bind the HTTP port before starting NeuroCallAi.
+	listener, err := net.Listen("tcp", httpServer.Addr)
+	if err != nil {
+		log.Printf("HTTP listen failed: %v", err)
+		return
+	}
+
 	httpErrors := make(chan error, 1)
 
 	go func() {
-		log.Printf("HTTP server running on :%s", httpPort)
-		httpErrors <- httpServer.ListenAndServe()
+		log.Printf("HTTP server running on %s", httpServer.Addr)
+		httpErrors <- httpServer.Serve(listener)
 	}()
+
+	log.Println("HTTP server is listening")
+
+	// Start NeuroCallAi independently.
+	neuroDone := make(chan struct{})
+
+	go runNeuroCall(ctx, neuroDone)
 
 	// Wait for shutdown signal or HTTP server failure.
 	select {
@@ -189,22 +237,35 @@ func main() {
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("HTTP server error: %v", err)
 		}
+
+		cancel()
 	}
 
 	// Graceful shutdown
-	shutdownCtx, cancel := context.WithTimeout(
+	cancel()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(
 		context.Background(),
 		10*time.Second,
 	)
-	defer cancel()
 
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP shutdown error: %v", err)
-		_ = httpServer.Close()
+
+		if closeErr := httpServer.Close(); closeErr != nil {
+			log.Printf("HTTP close error: %v", closeErr)
+		}
 	}
 
-	if err := neuroRuntime.Stop(); err != nil {
-		log.Printf("NeuroCallAi shutdown error: %v", err)
+	shutdownCancel()
+
+	// Wait for NeuroCallAi cleanup.
+	select {
+	case <-neuroDone:
+		log.Println("NeuroCallAi stopped")
+
+	case <-time.After(10 * time.Second):
+		log.Println("NeuroCallAi shutdown wait timed out")
 	}
 
 	log.Println("Backend shutdown completed")

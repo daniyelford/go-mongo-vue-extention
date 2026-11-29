@@ -6,16 +6,17 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/daniyelford/NeuroCallAi/core"
-	"github.com/daniyelford/NeuroCallAi/pkg/llm"
-	"github.com/daniyelford/NeuroCallAi/pkg/stt"
-	"github.com/daniyelford/NeuroCallAi/pkg/tts"
+	"go-mongo-vue-extention-go/NeuroCallAi/core"
+	"go-mongo-vue-extention-go/NeuroCallAi/pkg/llm"
+	"go-mongo-vue-extention-go/NeuroCallAi/pkg/stt"
+	"go-mongo-vue-extention-go/NeuroCallAi/pkg/tts"
 )
 
 var (
 	ErrMissingSTTModelPath = errors.New("neurocall: STT model path is required")
 	ErrMissingExternalIP   = errors.New("neurocall: external IP is required")
 	ErrAlreadyStarted      = errors.New("neurocall: runtime is already started")
+	ErrRuntimeClosed       = errors.New("neurocall: runtime is closed")
 )
 
 type Config struct {
@@ -26,11 +27,17 @@ type Config struct {
 	RTPMinPort   int
 	RTPMaxPort   int
 }
-
 type Runtime struct {
-	mu      sync.Mutex
-	server  *core.SIPServer
-	started bool
+	mu        sync.Mutex
+	stopOnce  sync.Once
+	server    *core.SIPServer
+	tts       *tts.LocalTTS
+	started   bool
+	starting  bool
+	closed    bool
+	startDone chan struct{}
+	stopCh    chan struct{}
+	stopErr   error
 }
 
 func New(cfg Config) (*Runtime, error) {
@@ -80,10 +87,12 @@ func New(cfg Config) (*Runtime, error) {
 	localSTT.BeamWidth = 10
 
 	localLLM := llm.NewLocalLLM()
+
 	localTTS, err := tts.NewLocalTTS()
 	if err != nil {
 		return nil, fmt.Errorf("create local TTS: %w", err)
 	}
+
 	server := core.NewSIPServer(
 		coreCfg.SIP,
 		nil,
@@ -95,51 +104,94 @@ func New(cfg Config) (*Runtime, error) {
 
 	return &Runtime{
 		server: server,
+		tts:    localTTS,
+		stopCh: make(chan struct{}),
 	}, nil
 }
-
 func (r *Runtime) Start(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("neurocall: context is nil")
+	}
 	r.mu.Lock()
-
-	if r.started {
+	if r.closed {
+		r.mu.Unlock()
+		return ErrRuntimeClosed
+	}
+	if r.started || r.starting {
 		r.mu.Unlock()
 		return ErrAlreadyStarted
 	}
-
-	r.started = true
+	r.starting = true
+	r.startDone = make(chan struct{})
+	startDone := r.startDone
 	r.mu.Unlock()
-
-	if err := r.server.Listen(ctx); err != nil {
-		r.mu.Lock()
-		r.started = false
-		r.mu.Unlock()
-
-		return fmt.Errorf("start SIP server: %w", err)
+	// Listen must run outside the Runtime mutex.
+	err := r.server.Listen(ctx)
+	r.mu.Lock()
+	r.starting = false
+	if err == nil && !r.closed {
+		r.started = true
 	}
-	// go func() {
-	// 	<-ctx.Done()
-
-	// 	r.mu.Lock()
-	// 	r.started = false
-	// 	r.mu.Unlock()
-	// }()
+	closed := r.closed
+	close(startDone)
+	r.mu.Unlock()
+	if err != nil {
+		stopErr := r.Stop()
+		startErr := fmt.Errorf("start SIP server: %w", err)
+		if stopErr != nil {
+			return errors.Join(startErr, stopErr)
+		}
+		return startErr
+	}
+	if closed {
+		return ErrRuntimeClosed
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = r.Stop()
+		case <-r.stopCh:
+		}
+	}()
 	return nil
 }
 
 func (r *Runtime) Stop() error {
-	r.mu.Lock()
+	r.stopOnce.Do(func() {
+		r.mu.Lock()
 
-	if !r.started {
+		r.closed = true
+		r.started = false
+
+		var startDone chan struct{}
+
+		if r.starting {
+			startDone = r.startDone
+		}
+
 		r.mu.Unlock()
-		return nil
-	}
 
-	r.started = false
-	r.mu.Unlock()
+		// Wait until an ongoing Listen operation finishes.
+		if startDone != nil {
+			<-startDone
+		}
 
-	if err := r.server.Stop(); err != nil {
-		return fmt.Errorf("stop SIP server: %w", err)
-	}
+		close(r.stopCh)
 
-	return nil
+		if err := r.server.Stop(); err != nil {
+			r.stopErr = errors.Join(
+				r.stopErr,
+				fmt.Errorf("stop SIP server: %w", err),
+			)
+		}
+
+		if err := r.tts.Close(); err != nil {
+			r.stopErr = errors.Join(
+				r.stopErr,
+				fmt.Errorf("close TTS: %w", err),
+			)
+		}
+	})
+
+	return r.stopErr
 }
