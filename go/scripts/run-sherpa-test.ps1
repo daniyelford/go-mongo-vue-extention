@@ -8,10 +8,8 @@
 
 $ErrorActionPreference = "Stop"
 
-$dllSource = Join-Path $PSScriptRoot "..\NeuroCallAi"
-$dllSource = (Resolve-Path $dllSource).Path
-
-$testDirectory = Split-Path -Parent $TestExe
+$dllBin = Join-Path $PSScriptRoot "..\build"
+$dllBin = (Resolve-Path $dllBin).Path
 
 $dllNames = @(
     "onnxruntime.dll",
@@ -20,16 +18,20 @@ $dllNames = @(
 )
 
 foreach ($dllName in $dllNames) {
-    $source = Join-Path $dllSource $dllName
+    $dllPath = Join-Path $dllBin $dllName
 
-    if (-not (Test-Path $source)) {
-        Write-Error "Required DLL not found: $source"
+    if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+        Write-Error "Required DLL not found: $dllPath"
         exit 1
     }
-
-    Copy-Item -LiteralPath $source -Destination $testDirectory -Force
 }
 
-& $TestExe @TestArgs
+if (-not (Test-Path -LiteralPath $TestExe -PathType Leaf)) {
+    Write-Error "Test executable not found: $TestExe"
+    exit 1
+}
 
+$env:PATH = "$dllBin;$env:PATH"
+
+& $TestExe @TestArgs
 exit $LASTEXITCODE
